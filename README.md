@@ -1,6 +1,6 @@
 # 砚藏联动
 
-在安卓 TauriTavern 和砚藏之间导入、发送角色卡。扩展 0.2.8 适用于官方 TauriTavern 2.3.0，兼容砚藏 Android 0.8.5、0.8.6 和 0.9.8。
+在安卓 TauriTavern 和砚藏之间导入、发送角色卡。扩展 0.2.9 补充 TauriTavern 2.5 的语言参数，沿用 0.2.8 的配对和角色卡传输协议。保留对砚藏 Android 0.8.5、0.8.6 和 0.9.8 的兼容。现行安卓版本可单独升级扩展。
 
 [下载砚藏](https://github.com/yanxu-orange/ST-Orange-Yancang/releases/latest)
 

@@ -124,7 +124,7 @@ async function performCall(action, extra = {}, scope = captureConnection(), deta
     try {
         await dRun('native_start', () => host().invoke.safeInvoke('start_legacy_mcp_tool_call', { dto: { executionCallId: id } }), { kind: action, call: diagnosticCall, generation: scope.generation });
         if (!detached) requireCurrent(scope);
-        result = await dRun('native_call', () => host().invoke.safeInvoke('call_legacy_mcp_tool', { dto: {
+        result = await dRun('native_call', () => host().invoke.safeInvoke('call_legacy_mcp_tool', { locale: navigator.language || 'en', dto: {
             executionCallId: id, toolId: `mcp/${scope.registration}:${TOOL}`, argumentsJson,
         } }), { kind: action, call: diagnosticCall, generation: scope.generation });
         try { diagnostic?.result(result, { call: diagnosticCall, generation: scope.generation }); } catch {}
@@ -177,7 +177,7 @@ async function pairAttempt(attempt) {
         await checked(host().api.mcp.tools.setPermission({registrationId:localRegistration,nativeName:'yancang_android_pair',permission:'allow'}));
         execution=crypto.randomUUID();pairCallId=execution;
         await checked(host().invoke.safeInvoke('start_legacy_mcp_tool_call',{dto:{executionCallId:execution}}));
-        const result=await checked(host().invoke.safeInvoke('call_legacy_mcp_tool',{dto:{executionCallId:execution,toolId:`mcp/${localRegistration}:yancang_android_pair`,argumentsJson:JSON.stringify(client)}}));
+        const result=await checked(host().invoke.safeInvoke('call_legacy_mcp_tool', { locale: navigator.language || 'en',dto:{executionCallId:execution,toolId:`mcp/${localRegistration}:yancang_android_pair`,argumentsJson:JSON.stringify(client)}}));
         if(result.outcome!=='known_response'||result.response?.kind!=='tool_result'||result.response.isError)throw Error('unavailable');
         const value=JSON.parse(result.response.structuredJson||result.response.textBlocks.map(b=>b.text).join(''));
         if(value.state!=='connected') { status(value.state==='pending'?'请在砚藏 中允许首次连接':value.state==='denied'?'砚藏 尚未允许此连接':'等待砚藏'); return; }

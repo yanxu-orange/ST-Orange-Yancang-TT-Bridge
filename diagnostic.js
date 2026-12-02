@@ -23,7 +23,7 @@ function classify(error) {
     if (text.includes('mcp.discovery_initialize_failed') || text.includes('mcp.call_initialize_failed')) return 'initialize_failed';
     return 'other';
 }
-export function createDiagnostic({ storage = globalThis.localStorage, clock = () => performance.now(), wall = () => Date.now(), download = null } = {}) {
+export function createDiagnostic({ storage = globalThis.localStorage, clock = () => performance.now(), wall = () => Date.now(), download = null, loadExporter = () => import('../../../file-export.js') } = {}) {
     let born = wall(), origin = clock(), segment = 1, seq = 0, events = [], dropped = 0, lastSave = -Infinity, saveTimer = null, cleared = false;
     const important = e => e.stage.endsWith('_fail') || ['page_start','click_connect','local_detach','confirm','task_visible','retention_expired'].includes(e.stage) || e.stage==='result' && !['known_response','other'].includes(e.kind);
     try {
@@ -79,8 +79,17 @@ export function createDiagnostic({ storage = globalThis.localStorage, clock = ()
         expire();
         const t=snapshot(); if (!validTrace(t)) throw new Error('diagnostic_export_unavailable');
         const text=JSON.stringify(t);if(new TextEncoder().encode(text).length>MAX)throw new Error('diagnostic_export_unavailable');
-        if (download) await download(new Blob([text],{type:'application/json'}),'Yancang-TT-extension-diagnostic.json');
-        else { const { downloadBlobWithRuntime } = await import('../../../file-export.js'); await downloadBlobWithRuntime(new Blob([text],{type:'application/json'}),'Yancang-TT-extension-diagnostic.json'); }
+        const blob=new Blob([text],{type:'application/json'}), name='Yancang-TT-extension-diagnostic.json';
+        let delivered;
+        if (download) delivered=await download(blob,name);
+        else {
+            const api=await loadExporter();
+            const save=typeof api.deliverBlob==='function'?api.deliverBlob:api.downloadBlobWithRuntime;
+            if(typeof save!=='function')throw new Error('diagnostic_export_unavailable');
+            // Choose by capability; do not retry a failed native share through another API.
+            delivered=await save(blob,name);
+        }
+        if(delivered?.delivered===false||delivered?.completed===false)throw new Error('diagnostic_export_cancelled');
         return text;
     }
     event('page_start');

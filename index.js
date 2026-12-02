@@ -2,6 +2,8 @@
 // Safe recent linkage diagnostics are available in ordinary builds.
 let diagnostic = null, diagnosticCallSequence = 0, diagnosticLastTask = '';
 const dEvent = (stage, detail = {}) => { try { diagnostic?.event(stage, { generation: connectionGeneration, ...detail }); } catch {} };
+const dStep = (stage, fn, detail = {}) => diagnostic ? diagnostic.step(stage, fn, { generation: connectionGeneration, ...detail }) : fn();
+const dResult = (result, detail = {}) => {try{diagnostic?.result(result,{generation:connectionGeneration,...detail});}catch{}};
 const dRun = (stage, fn, detail = {}) => diagnostic ? diagnostic.run(stage, fn, { generation: connectionGeneration, ...detail }) : fn();
 const TOOL = 'yancang_single_card';
 const OWNER = 'yancang-tt-single-card-v1';
@@ -50,8 +52,8 @@ const host = () => {
     if (!h?.api?.mcp || !h?.invoke?.safeInvoke) throw new Error('host_unavailable');
     return h;
 };
-async function settingsModule() { return await import('../../../extensions.js'); }
-async function requestHeaders() { return (await import('../../../../script.js')).getRequestHeaders(); }
+async function settingsModule() {return await dRun('settings_load',()=>import('../../../extensions.js'));}
+async function requestHeaders() {return await dRun('settings_load',async()=>(await import('../../../../script.js')).getRequestHeaders());}
 async function checkProxy() {
     const settings = await dRun('proxy', () => host().invoke.safeInvoke('get_tauritavern_settings'));
     const proxy = settings?.requestProxy ?? settings?.request_proxy;
@@ -59,6 +61,7 @@ async function checkProxy() {
 }
 
 async function forgetRegistration(id) {
+    return await dRun('connection_cleanup', async () => {
     if (!id) return;
     const api = host().api.mcp;
     const record = (await dRun('registration_list', () => api.servers.list())).servers.find(s => s.id === id);
@@ -71,8 +74,9 @@ async function forgetRegistration(id) {
     const module = await settingsModule();
     if (module.extension_settings[STORAGE_KEY] === id) {
         delete module.extension_settings[STORAGE_KEY];
-        (await import('../../../../script.js')).saveSettingsDebounced();
+        await dRun('settings_save',async()=>(await import('../../../../script.js')).saveSettingsDebounced());
     }
+    }, {});
 }
 function disconnect(notify = true, invalidateAction = true) {
     pairGeneration++; clearTimeout(reconnectTimer);
@@ -107,19 +111,19 @@ function disconnect(notify = true, invalidateAction = true) {
 function call(action, extra = {}) {
     const scope = captureConnection();
     const call = ++diagnosticCallSequence;
-    dEvent('queue_begin', { kind: action, call, generation: scope.generation });
-    const attempt = serialCalls.tail.then(() => { dEvent('queue_end', { kind: action, call, generation: scope.generation }); return performCall(action, extra, scope, false, call); });
+    const waiting=dRun('queue',()=>serialCalls.tail,{kind:action,call,generation:scope.generation});
+    const attempt=waiting.then(()=>performCall(action,extra,scope,false,call));
     serialCalls.tail = attempt.catch(() => {});
     return attempt;
 }
 async function performCall(action, extra = {}, scope = captureConnection(), detached = false, diagnosticCall = ++diagnosticCallSequence) {
+    return await dRun('rpc', async () => {
     if (!detached) requireCurrent(scope);
     if (!scope.value || !scope.registration) throw new Error('permission_or_connection');
-    await checkProxy();
+    await dRun('rpc_proxy',checkProxy,{call:diagnosticCall,kind:action});
     if (!detached) requireCurrent(scope);
-    const argumentsJson = JSON.stringify({ sessionId: scope.value.sessionId, capability: scope.value.capability, action, clientRevision: 3, ...extra });
-    if (new TextEncoder().encode(argumentsJson).length > 256 * 1024) throw new Error('size_limit');
-    const id = crypto.randomUUID(); if (!detached) callId = id;
+    const argumentsJson = dStep('rpc_arguments',()=>{const value=JSON.stringify({sessionId:scope.value.sessionId,capability:scope.value.capability,action,clientRevision:3,...extra});if(new TextEncoder().encode(value).length>256*1024)throw Error('size_limit');return value;},{call:diagnosticCall,kind:action});
+    const id=dStep('rpc_identity',()=>crypto.randomUUID(),{call:diagnosticCall,kind:action}); if (!detached) callId = id;
     let result;
     try {
         await dRun('native_start', () => host().invoke.safeInvoke('start_legacy_mcp_tool_call', { dto: { executionCallId: id } }), { kind: action, call: diagnosticCall, generation: scope.generation });
@@ -130,13 +134,14 @@ async function performCall(action, extra = {}, scope = captureConnection(), deta
         try { diagnostic?.result(result, { call: diagnosticCall, generation: scope.generation }); } catch {}
     } finally { if (callId === id) callId = null; }
     if (!detached) requireCurrent(scope);
-    if (result.outcome !== 'known_response') throw new Error(result.outcome === 'outcome_unknown' ? 'unknown' : 'permission_or_connection');
-    if (result.response?.kind !== 'tool_result' || result.response.isError) throw new Error('rejected');
+    dStep('rpc_outcome',()=>{if(result.outcome!=='known_response')throw Error(result.outcome==='outcome_unknown'?'unknown':'permission_or_connection');},{call:diagnosticCall,kind:action});
+    dStep('rpc_response',()=>{if(result.response?.kind!=='tool_result'||result.response.isError)throw Error('rejected');},{call:diagnosticCall,kind:action});
     let value;
-    try { value = JSON.parse(result.response.structuredJson || result.response.textBlocks.map(b => b.text).join('')); }
-    catch { throw new Error('invalid_response'); }
-    if (value.operationCancelled) throw new Error('cancelled');
+    try { value = dStep('rpc_parse',()=>JSON.parse(result.response.structuredJson || result.response.textBlocks.map(b => b.text).join('')),{call:diagnosticCall,kind:action}); }
+    catch(error) {throw new Error('invalid_response',{cause:error});}
+    dStep('rpc_cancelled',()=>{if(value.operationCancelled)throw Error('cancelled');},{call:diagnosticCall,kind:action});
     return value;
+    }, {kind:action,call:diagnosticCall,generation:scope.generation});
 }
 function encode(bytes) {
     let text = '';
@@ -149,48 +154,56 @@ function pairAndroid() {
     const work=pairQueue.then(()=>pairAttempt(attempt));pairQueue=work.catch(()=>{});return work;
 }
 async function pairAttempt(attempt) {
+    return await dRun('pair', async () => {
     let module=null, localRegistration=null, created=false, execution=null;
+    const pRun=(stage,fn)=>dRun(stage,fn,{attempt,kind:'connect'});
+    const pStep=(stage,fn)=>dStep(stage,fn,{attempt,kind:'connect'});
+    dEvent('runtime_capabilities',{attempt,secureContext:globalThis.isSecureContext===true,subtle:!!globalThis.crypto?.subtle,random:typeof globalThis.crypto?.getRandomValues==='function',uuid:typeof globalThis.crypto?.randomUUID==='function'});
     const active=()=>{if(attempt!==pairGeneration||!autoEnabled||module?.extension_settings[ENABLED_KEY]===false)throw Error('stale_pair');};
     const checked=async work=>{const value=await work;active();return value;};
     try {
-        active();module=await checked(settingsModule());
-        await checked(connectionCleanup); await checked(checkProxy());
+        active();module=await checked(pRun('settings_load',settingsModule));
+        await checked(pRun('pair_cleanup',()=>connectionCleanup)); await checked(pRun('pair_proxy',checkProxy));
         let client = module.extension_settings[CLIENT_KEY];
         if (!client || !/^[a-f0-9]{32}$/.test(client.clientId) || !/^[a-f0-9]{64}$/.test(client.secret)) {
-            const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2,'0')).join('');
-            client = { clientId: crypto.randomUUID().replaceAll('-',''), secret };
+            client=pStep('client_identity',()=>{const secret=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');return {clientId:crypto.randomUUID().replaceAll('-',''),secret};});
             module.extension_settings[CLIENT_KEY] = client;
-            (await checked(import('../../../../script.js'))).saveSettingsDebounced();
+            await checked(pRun('settings_save',async()=>(await import('../../../../script.js')).saveSettingsDebounced()));
         }
         if (!registrationId) {
             const prior = module.extension_settings[STORAGE_KEY];
-            const registrations = (await checked(host().api.mcp.servers.list())).servers;
-            const existing = registrations.find(row => row.id === prior && row.displayName === OWNER && row.endpoint === ENDPOINT);
+            const listed=await checked(pRun('pair_registration_list',()=>host().api.mcp.servers.list()));
+            const existing=pStep('pair_registration_list_validate',()=>listed.servers.find(row=>row.id===prior&&row.displayName===OWNER&&row.endpoint===ENDPOINT));
             if(!existing&&prior)await checked(forgetRegistration(prior));
-            const registration = existing || await host().api.mcp.servers.create({displayName:OWNER,endpoint:ENDPOINT,headers:{},protocolVersion:'2025-03-26'});
-            localRegistration=registration.id;created=!existing;active();registrationId=localRegistration;module.extension_settings[STORAGE_KEY]=localRegistration;
-            (await checked(import('../../../../script.js'))).saveSettingsDebounced();
-            await checked(host().api.mcp.servers.setState({registrationId:localRegistration,state:'active'}));
+            const registration = existing || await pRun('pair_registration_create',()=>host().api.mcp.servers.create({displayName:OWNER,endpoint:ENDPOINT,headers:{},protocolVersion:'2025-03-26'}));
+            localRegistration=pStep('pair_registration_create_validate',()=>registration.id);created=!existing;active();registrationId=localRegistration;module.extension_settings[STORAGE_KEY]=localRegistration;
+            await checked(pRun('settings_save',async()=>(await import('../../../../script.js')).saveSettingsDebounced()));
+            await checked(pRun('pair_registration_activate',()=>host().api.mcp.servers.setState({registrationId:localRegistration,state:'active'})));
         }
         localRegistration=localRegistration||registrationId;active();
-        await checked(dRun('discover', () => host().api.mcp.servers.discover(localRegistration), { kind: 'connect' }));
-        await checked(host().api.mcp.tools.setPermission({registrationId:localRegistration,nativeName:'yancang_android_pair',permission:'allow'}));
-        execution=crypto.randomUUID();pairCallId=execution;
-        await checked(host().invoke.safeInvoke('start_legacy_mcp_tool_call',{dto:{executionCallId:execution}}));
-        const result=await checked(host().invoke.safeInvoke('call_legacy_mcp_tool', { locale: navigator.language || 'en',dto:{executionCallId:execution,toolId:`mcp/${localRegistration}:yancang_android_pair`,argumentsJson:JSON.stringify(client)}}));
-        if(result.outcome!=='known_response'||result.response?.kind!=='tool_result'||result.response.isError)throw Error('unavailable');
-        const value=JSON.parse(result.response.structuredJson||result.response.textBlocks.map(b=>b.text).join(''));
-        if(value.state!=='connected') { status(value.state==='pending'?'请在砚藏 中允许首次连接':value.state==='denied'?'砚藏 尚未允许此连接':'等待砚藏'); return; }
+        await checked(pRun('discover', () => host().api.mcp.servers.discover(localRegistration)));
+        await checked(pRun('pair_permission',()=>host().api.mcp.tools.setPermission({registrationId:localRegistration,nativeName:'yancang_android_pair',permission:'allow'})));
+        execution=pStep('rpc_identity',()=>crypto.randomUUID());pairCallId=execution;
+        await checked(pRun('pair_native_start',()=>host().invoke.safeInvoke('start_legacy_mcp_tool_call',{dto:{executionCallId:execution}})));
+        const result=await checked(pRun('pair_native_call',()=>host().invoke.safeInvoke('call_legacy_mcp_tool', { locale: navigator.language || 'en',dto:{executionCallId:execution,toolId:`mcp/${localRegistration}:yancang_android_pair`,argumentsJson:JSON.stringify(client)}})));
+        dResult(result,{attempt,kind:'connect'});
+        pStep('pair_outcome',()=>{if(result.outcome!=='known_response')throw Error('unavailable');});
+        pStep('pair_response',()=>{if(result.response?.kind!=='tool_result'||result.response.isError)throw Error('rejected');});
+        const value=pStep('pair_parse',()=>JSON.parse(result.response.structuredJson||result.response.textBlocks.map(b=>b.text).join('')));
+        const state=pStep('pair_state',()=>value.state);
+        if(state!=='connected') { dEvent(['pending','denied','disabled'].includes(state)?'pair_'+state:'pair_other',{attempt});status(state==='pending'?'请在砚藏 中允许首次连接':state==='denied'?'砚藏 尚未允许此连接':'等待砚藏'); return; }
         const parsed=value.credentials;
-        if(!parsed||!Number.isInteger(parsed.port)||parsed.port!==18771||!/^[a-f0-9]{32}$/.test(parsed.sessionId)||!/^[a-f0-9]{64}$/.test(parsed.capability))throw Error('invalid_response');
-        await checked(host().api.mcp.tools.setPermission({registrationId:localRegistration,nativeName:TOOL,permission:'allow'}));
-        const identityKey = await checked(crypto.subtle.importKey(
+        pStep('pair_credentials',()=>{if(!parsed||!Number.isInteger(parsed.port)||parsed.port!==18771||!/^[a-f0-9]{32}$/.test(parsed.sessionId)||!/^[a-f0-9]{64}$/.test(parsed.capability))throw Error('invalid_response');});
+        await checked(pRun('business_permission',()=>host().api.mcp.tools.setPermission({registrationId:localRegistration,nativeName:TOOL,permission:'allow'})));
+        const identityKey = await checked(pRun('identity_key',()=>crypto.subtle.importKey(
             'raw', new TextEncoder().encode(client.secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
-        ));
+        )));
         active();connectionGeneration++;operationGeneration++;connection=parsed;stopped=false;ready=true;reconnectDelay=1500;
         catalogIdentityKey = identityKey;
-        status('已连接砚藏');schedulePoll();
-    } catch {
+        dEvent('pair_ready',{attempt});status('已连接砚藏');schedulePoll();
+    } catch (error) {
+        // Keep the cause even though automatic reconnect intentionally absorbs this rejection.
+        try { await pRun('pair',()=>{throw error;}); } catch {}
         if(attempt!==pairGeneration){if(created&&localRegistration)await forgetRegistration(localRegistration).catch(()=>{});return;}
         connection=null;ready=false;status('等待砚藏，后台自动重连');reconnectDelay=Math.min(15000,Math.round(reconnectDelay*1.5));
     } finally {
@@ -198,6 +211,7 @@ async function pairAttempt(attempt) {
         if(attempt!==pairGeneration&&execution)await host().invoke.safeInvoke('cancel_legacy_mcp_tool_call',{dto:{executionCallId:execution}}).catch(()=>{});
         if(attempt===pairGeneration){connecting=false;clearTimeout(reconnectTimer);if(!ready&&module?.extension_settings[ENABLED_KEY]!==false)reconnectTimer=setTimeout(pairAndroid,reconnectDelay);}
     }
+    }, {attempt});
 }
 async function taskFor(direction) {
     const info = await call('status');
@@ -205,24 +219,22 @@ async function taskFor(direction) {
     return info.task;
 }
 async function receive(task, scope, generation) {
+    return await dRun('receive', async () => {
     requireCurrent(scope);
     if (stopped || generation !== operationGeneration) throw new Error('cancelled');
-    if (task.businessStarted || attemptedImports.has(task.operationId) || task.operationId === lastImportedOperation) throw new Error('unknown');
-    if (!Number.isInteger(task.bytes) || task.bytes < 8 || task.bytes > MAX_CARD || task.chunkBytes !== CHUNK) throw new Error('invalid_response');
+    dStep('receive_validate',()=>{if(task.businessStarted||attemptedImports.has(task.operationId)||task.operationId===lastImportedOperation)throw Error('unknown');if(!Number.isInteger(task.bytes)||task.bytes<8||task.bytes>MAX_CARD||task.chunkBytes!==CHUNK)throw Error('invalid_response');});
     const parts = [];
     const total = Math.ceil(task.bytes / CHUNK);
     for (let index = 0; index < total; index++) {
         if (stopped || generation !== operationGeneration) throw new Error('cancelled');
         const part = await call('get', { operationId: task.operationId, index });
-        const bytes = Uint8Array.from(atob(part.chunk), c => c.charCodeAt(0));
-        if (part.index !== index || bytes.length !== Math.min(CHUNK, task.bytes - index * CHUNK)) throw new Error('invalid_response');
+        const bytes = dStep('chunk_decode',()=>Uint8Array.from(atob(part.chunk),c=>c.charCodeAt(0)),{index});
+        dStep('chunk_validate',()=>{if(part.index!==index||bytes.length!==Math.min(CHUNK,task.bytes-index*CHUNK))throw Error('invalid_response');},{index});
         parts.push(bytes); status(`正在接收 ${index + 1} / ${total}`);
     }
     if (stopped || generation !== operationGeneration) throw new Error('cancelled');
-    const body = new FormData();
-    body.set('avatar', new File(parts, 'yancang-character.png', { type: 'image/png' }));
-    body.set('file_type', 'png');
-    const headers = await requestHeaders(); delete headers['Content-Type'];
+    const body=dStep('import_form',()=>{const body=new FormData();body.set('avatar',new File(parts,'yancang-character.png',{type:'image/png'}));body.set('file_type','png');return body;});
+    const headers=await dRun('import_headers',requestHeaders); delete headers['Content-Type'];
     requireCurrent(scope);
     if (stopped || generation !== operationGeneration) throw new Error('cancelled');
     attemptedImports.add(task.operationId);
@@ -239,16 +251,16 @@ async function receive(task, scope, generation) {
             if (stopped || generation !== operationGeneration) throw new Error('unknown');
             return fetch('/api/characters/import', { method: 'POST', headers, body });
         });
-        if (!response.ok) throw new Error('unknown');
-        result = await response.json();
-        if (!result.file_name || result.replaced !== false) throw new Error('unknown');
-    } catch { throw new Error('unknown'); }
+        dStep('import_http',()=>{if(!response.ok)throw Error('unknown');});
+        result=await dRun('import_parse',()=>response.json());
+        dStep('import_validate',()=>{if(!result.file_name||result.replaced!==false)throw Error('unknown');});
+    } catch(error) {throw new Error('unknown',{cause:error});}
     requireCurrent(scope);
     if (stopped || generation !== operationGeneration) throw new Error("unknown");
     lastImportedOperation = task.operationId;
     const post = result.post_import;
     const attachedWarning = !!post && (post.has_agent_profiles === true || post.has_agent_skills === true);
-    try { await call('finish', { operationId: task.operationId, receipt: true, attachedWarning: !!attachedWarning }); }
+    try { await dRun('finish_receipt',()=>call('finish',{operationId:task.operationId,receipt:true,attachedWarning:!!attachedWarning})); }
     catch {
         requireCurrent(scope);
         if (stopped || generation !== operationGeneration) throw new Error('unknown');
@@ -258,6 +270,7 @@ async function receive(task, scope, generation) {
     if (stopped || generation !== operationGeneration) throw new Error('unknown');
     status(attachedWarning ? '角色已导入，附带资料请查看TT提示' : '已导入 TauriTavern');
     await refreshCharacters();
+    }, {});
 }
 async function receiveObserved(task, scope) {
     if (task.businessStarted || attemptedImports.has(task.operationId) || receivingOperations.has(task.operationId)) return;
@@ -283,14 +296,14 @@ async function send() {
 }
 
 async function exportSelected(task, avatar) {
+    return await dRun('export', async () => {
     const generation = operationGeneration;
     status('正在准备所选角色卡，请等待发送完成后返回砚藏');
-    const response = await fetch('/api/characters/export', { method: 'POST', headers: await requestHeaders(),
-        body: JSON.stringify({ avatar_url: avatar, format: 'png' }) });
-    if (!response.ok) throw new Error('export_failed');
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.length < 8 || bytes.length > MAX_CARD) throw new Error('size_limit');
-    if (![137,80,78,71,13,10,26,10].every((value,index) => bytes[index] === value)) throw new Error('export_failed');
+    const response = await dRun('export_http',async()=>fetch('/api/characters/export', { method: 'POST', headers: await dRun('export_headers',requestHeaders),
+        body: JSON.stringify({ avatar_url: avatar, format: 'png' }) }));
+    dStep('export_http',()=>{if(!response.ok)throw Error('export_failed');});
+    const bytes = new Uint8Array(await dRun('export_read',()=>response.arrayBuffer()));
+    dStep('export_validate',()=>{if(bytes.length<8||bytes.length>MAX_CARD)throw Error('size_limit');if(![137,80,78,71,13,10,26,10].every((v,i)=>bytes[i]===v))throw Error('export_failed');});
     const total = Math.ceil(bytes.length / CHUNK);
     for (let index = 0; index < total; index++) {
         if (stopped || generation !== operationGeneration) throw new Error('cancelled');
@@ -302,10 +315,12 @@ async function exportSelected(task, avatar) {
     if (generation !== operationGeneration) throw new Error('cancelled');
     return await call('finish', { operationId: task.operationId });
 
+    }, {});
 }
 async function refreshCharacters() {
+    return await dRun('refresh', async () => {
     try {
-        await (await import('../../../../script.js')).getCharacters();
+        await dRun('refresh',async()=>(await import('../../../../script.js')).getCharacters());
         refreshNeeded = false;
         panel.querySelector('[data-action="refresh"]').hidden = true;
     } catch {
@@ -313,33 +328,37 @@ async function refreshCharacters() {
         panel.querySelector('[data-action="refresh"]').hidden = false;
         status('已导入，角色列表刷新未完成；可仅刷新列表');
     }
+    }, {});
 }
 function schedulePoll() {
     clearTimeout(pollTimer);
     if (connection && !stopped) pollTimer = setTimeout(poll, 1200);
 }
 async function thumbnail(id) {
+    return await dRun('thumbnail', async () => {
     const scope = captureConnection();
     let encoded = '';
     const requestId = catalogRequest;
     const character = entries.get(id);
     if (character) try {
-        const mod = await import('../../../../script.js');
+        const mod=await dRun('thumbnail_module',()=>import('../../../../script.js'));
         const image = new Image(); image.src = mod.getThumbnailUrl('avatar', character.avatar);
-        await Promise.race([image.decode(), new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))]);
+        await dRun('thumbnail_decode',()=>Promise.race([image.decode(),new Promise((_,reject)=>setTimeout(()=>reject(Error('timeout')),5000))]));
+        const data=dStep('thumbnail_canvas',()=>{
         const canvas = document.createElement('canvas');
         const scale = Math.min(1, 128 / Math.max(image.naturalWidth, image.naturalHeight));
         canvas.width = Math.max(1, Math.round(image.naturalWidth * scale)); canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
         canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-        const data = canvas.toDataURL('image/jpeg', 0.75).split(',')[1];
+        return canvas.toDataURL('image/jpeg',0.75).split(',')[1];});
         if (data.length <= 87384) encoded = data;
     } catch { /* A thumbnail failure never changes card selection or reads a full PNG. */ }
     requireCurrent(scope);
     await call('thumbnail', { requestId, entryId: id, chunk: encoded });
+    }, {});
 }
 async function catalogEntryId(key, avatar) {
     const input = new TextEncoder().encode('yancang/catalog/avatar/v1\0' + avatar);
-    const digest = new Uint8Array(await crypto.subtle.sign('HMAC', key, input));
+    const digest = new Uint8Array(await crypto.subtle.sign('HMAC',key,input));
     return Array.from(digest.subarray(0, 16), b => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -347,13 +366,13 @@ async function readCatalogResponse() {
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), CATALOG_FETCH_TIMEOUT_MS);
     try {
-        const headers = await requestHeaders();
+        const headers=await dRun('catalog_headers',requestHeaders);
         const response = await dRun('catalog_fetch', () => fetch('/api/characters/all', {
             method: 'POST', headers, body: '{}', signal: abort.signal,
         }));
-        if (!response.ok) throw new Error('catalog_failed');
+        dStep('catalog_http',()=>{if(!response.ok)throw Error('catalog_failed');});
         const list = await dRun('catalog_parse', () => response.json());
-        if (!Array.isArray(list)) throw new Error('catalog_failed');
+        dStep('catalog_validate',()=>{if(!Array.isArray(list))throw Error('catalog_failed');});
         return list;
     } finally {
         clearTimeout(timeout);
@@ -361,6 +380,7 @@ async function readCatalogResponse() {
 }
 
 async function publishCatalog(request) {
+    return await dRun('catalog', async () => {
     const scope = captureConnection();
     const key = catalogIdentityKey;
     await call('catalogStarted', { requestId: request });
@@ -376,17 +396,17 @@ async function publishCatalog(request) {
         const rows = [...candidates];
         const activeEntries = new Map();
         for (let offset = 0; offset < Math.max(1, rows.length); offset += CATALOG_PAGE_SIZE) {
-            const page = await Promise.all(rows.slice(offset, offset + CATALOG_PAGE_SIZE).map(async ([avatar, name]) => ({
+            const page=await dRun('catalog_sign',()=>Promise.all(rows.slice(offset,offset+CATALOG_PAGE_SIZE).map(async([avatar,name])=>({
                 id: await catalogEntryId(key, avatar), avatar, name,
-            })));
+            }))),{index:offset/CATALOG_PAGE_SIZE});
             requireCurrent(scope);
             for (const entry of page) activeEntries.set(entry.id, entry);
             const done = offset + CATALOG_PAGE_SIZE >= rows.length;
             if (done) entries = activeEntries;
-            await call('catalog', {
+            await dRun('catalog_page',()=>call('catalog', {
                 requestId: request, index: offset / CATALOG_PAGE_SIZE,
                 entries: page.map(({ id, name }) => ({ id, name })), done,
-            });
+            }),{index:offset/CATALOG_PAGE_SIZE});
         }
         requireCurrent(scope);
         catalogRequest = request;
@@ -398,8 +418,10 @@ async function publishCatalog(request) {
         requireCurrent(scope);
         status('角色列表读取中断，可返回砚藏重试');
     }
+    }, {});
 }
 async function poll() {
+    return await dRun('poll', async () => {
     if (polling || busy || !connection || stopped) { schedulePoll(); return; }
     polling = true;
     const scope = captureConnection();
@@ -442,6 +464,7 @@ async function poll() {
         else if (error?.message === 'proxy_enabled') await disconnect();
         else { await disconnect(false); if (autoEnabled) reconnectTimer=setTimeout(pairAndroid,reconnectDelay); } // Never replay a business request.
     } finally { if (isCurrent(scope)) { polling = false; schedulePoll(); } }
+    }, {});
 }
 window.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { if (ready) schedulePoll(); else if (autoEnabled) void pairAndroid(); } });
 const errors = {
@@ -457,11 +480,12 @@ const errors = {
     host_unavailable: '需要官方 TauriTavern 2.3.0 的联动能力',
 };
 panel.addEventListener('click', async event => {
+    return await dRun('action',async()=>{
     const action = event.target.closest('[data-action]')?.dataset.action;
     if (!action) return;
-    if (action === 'enable') { autoEnabled=true; const module=await settingsModule(); module.extension_settings[ENABLED_KEY]=true; (await import('../../../../script.js')).saveSettingsDebounced(); await pairAndroid(); return; }
+    if (action === 'enable') { autoEnabled=true; const module=await settingsModule(); module.extension_settings[ENABLED_KEY]=true; await dRun('settings_save',async()=>(await import('../../../../script.js')).saveSettingsDebounced()); await pairAndroid(); return; }
     if (action === 'disconnect') {
-        autoEnabled=false; const module=await settingsModule(); module.extension_settings[ENABLED_KEY]=false; (await import('../../../../script.js')).saveSettingsDebounced();
+        autoEnabled=false; const module=await settingsModule(); module.extension_settings[ENABLED_KEY]=false; await dRun('settings_save',async()=>(await import('../../../../script.js')).saveSettingsDebounced());
         const ending = disconnect(); const generation = connectionGeneration;
         status('已断开TT连接，正在通知砚藏…');
         const ended = await ending;
@@ -473,9 +497,9 @@ panel.addEventListener('click', async event => {
         operationGeneration++;
         stopped = true;
         try {
-            const task = (await call('status')).task;
+            const task = (await dRun('cancel_action',()=>call('status'))).task;
             requireCurrent(scope);
-            if (task) await call('cancel', { operationId: task.operationId });
+            if(task)await dRun('cancel_action',()=>call('cancel',{operationId:task.operationId}));
             requireCurrent(scope);
             currentTask = null;
             status(task?.businessStarted ? '上次发送结果未确认，不会自动重发；可主动开始新操作' : '本次操作已取消，原连接仍有效');
@@ -492,17 +516,20 @@ panel.addEventListener('click', async event => {
         status(errors[error?.message] || '连接或传输未完成，请检查连接与权限后重试');
         if (error?.message === 'proxy_enabled') await disconnect(ready, false);
     } finally { if (actionToken === actionGeneration) { busy = false; currentTask = null; updatePanel(); schedulePoll(); } }
+    });
 });
 jQuery(async () => {
     const container = document.querySelector('#extensions_settings2') || document.querySelector('#extensions_settings');
     if (!container) return;
     container.append(panel);
     try { diagnostic = (await import('./diagnostic.js')).attachDiagnostic(panel); } catch { /* Diagnostic failure must not alter business. */ }
+    return await dRun('startup',async()=>{
     startupCleanup = (async () => {
         try { await forgetRegistration((await settingsModule()).extension_settings[STORAGE_KEY]); } catch { /* No data/secret diagnostics. */ }
     })();
     await startupCleanup;
     autoEnabled=(await settingsModule()).extension_settings[ENABLED_KEY]!==false;
     if(autoEnabled) await pairAndroid(); else status("已关闭连接");
+    });
 });
 window.addEventListener('pagehide', () => { void disconnect(); });

@@ -28,7 +28,7 @@ panel.id = 'yancang-tt';
 panel.innerHTML = `<div class="inline-drawer">
 <div class="inline-drawer-toggle inline-drawer-header"><b>砚藏联动</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
 <div class="inline-drawer-content">
-<div class="yc-actions"><button data-action="enable" class="menu_button">开启自动连接</button><button data-action="disconnect" class="menu_button" hidden>关闭连接</button></div>
+<div class="yc-actions" data-connection-actions><button data-action="enable" class="menu_button">开启自动连接</button><button data-action="disconnect" class="menu_button" hidden>关闭连接</button></div>
 <div data-pending hidden></div><div class="yc-actions"><button data-action="cancel" class="menu_button" hidden>取消本次传输</button></div>
 <output role="status">未连接</output>
 <button data-action="refresh" class="menu_button" hidden>刷新角色列表</button>
@@ -173,7 +173,7 @@ async function pairAttempt(attempt) {
             await checked(host().api.mcp.servers.setState({registrationId:localRegistration,state:'active'}));
         }
         localRegistration=localRegistration||registrationId;active();
-        await checked(host().api.mcp.servers.discover(localRegistration));
+        await checked(dRun('discover', () => host().api.mcp.servers.discover(localRegistration), { kind: 'connect' }));
         await checked(host().api.mcp.tools.setPermission({registrationId:localRegistration,nativeName:'yancang_android_pair',permission:'allow'}));
         execution=crypto.randomUUID();pairCallId=execution;
         await checked(host().invoke.safeInvoke('start_legacy_mcp_tool_call',{dto:{executionCallId:execution}}));
